@@ -49,9 +49,34 @@ macro_rules! outputln {
     };
 }
 
-/// Result type for various stagings of a jobs
-pub type JobResult = Result<(), ()>;
-pub use client::Phase;
+pub use client::{FailureReason, Phase};
+
+/// Details to send to GitLab when a handler or its factory fails.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct JobError {
+    /// GitLab failure reason used by `retry:when`.
+    pub reason: Option<FailureReason>,
+    /// Exit code used by GitLab retry and allow-failure rules.
+    pub exit_code: Option<i32>,
+}
+
+impl From<()> for JobError {
+    fn from((): ()) -> Self {
+        Self::default()
+    }
+}
+
+impl From<FailureReason> for JobError {
+    fn from(reason: FailureReason) -> Self {
+        Self {
+            reason: Some(reason),
+            exit_code: None,
+        }
+    }
+}
+
+/// Result of running a handler step.
+pub type JobResult = Result<(), JobError>;
 
 /// A file that a [`JobHandler`] is willing to upload to the server
 ///
@@ -404,7 +429,7 @@ impl Runner {
         F: FnOnce(Job) -> Ret + Sync + Send + 'static,
         J: CancellableJobHandler<U> + Send + 'static,
         U: UploadableFile + Send + 'static,
-        Ret: Future<Output = Result<J, ()>> + Send + 'static,
+        Ret: Future<Output = Result<J, JobError>> + Send + 'static,
     {
         let response = self.client.request_job().await?;
         if let Some(response) = response {
@@ -443,7 +468,7 @@ impl Runner {
         F: Fn(Job) -> Ret + Sync + Send + 'static + Clone,
         J: CancellableJobHandler<U> + Send + 'static,
         U: UploadableFile + Send + 'static,
-        Ret: Future<Output = Result<J, ()>> + Send + 'static,
+        Ret: Future<Output = Result<J, JobError>> + Send + 'static,
     {
         loop {
             self.wait_for_space(maximum).await;

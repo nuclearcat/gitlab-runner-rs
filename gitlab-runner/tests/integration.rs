@@ -1,8 +1,11 @@
 use futures::future;
 use gitlab_runner::job::Job;
-use gitlab_runner::{GitlabLayer, JobHandler, JobResult, Phase, Runner, RunnerBuilder, outputln};
+use gitlab_runner::{
+    FailureReason, GitlabLayer, JobError, JobHandler, JobResult, Phase, Runner, RunnerBuilder,
+    outputln,
+};
 use gitlab_runner_mock::{
-    GitlabRunnerMock, MockJob, MockJobState, MockJobStepName, MockJobStepWhen,
+    GitlabRunnerMock, MockJob, MockJobArtifactWhen, MockJobState, MockJobStepName, MockJobStepWhen,
 };
 use std::fmt::Debug;
 use std::future::Future;
@@ -31,7 +34,7 @@ struct SimpleRun<S> {
 }
 
 impl SimpleRun<future::Ready<JobResult>> {
-    async fn dummy(result: JobResult) -> Result<SimpleRun<future::Ready<JobResult>>, ()> {
+    async fn dummy(result: JobResult) -> Result<SimpleRun<future::Ready<JobResult>>, JobError> {
         Ok(Self {
             step: Some(future::ready(result)),
         })
@@ -341,13 +344,72 @@ async fn job_fail() {
     let (mut runner, subscriber, _dir) = setup_runner(&mock).await;
     async {
         let got_job = runner
-            .request_job(|_job| SimpleRun::dummy(Err(())))
+            .request_job(|_job| SimpleRun::dummy(Err(().into())))
             .await
             .unwrap();
         assert!(got_job);
         runner.wait_for_space(1).await;
         assert_eq!(MockJobState::Failed, job.state());
         assert_eq!(None, job.failure_reason());
+        assert_eq!(None, job.exit_code());
+    }
+    .with_subscriber(subscriber)
+    .await;
+}
+
+#[tokio::test]
+async fn script_error_survives_after_script_and_failed_upload() {
+    let mock = GitlabRunnerMock::start().await;
+    let mut builder = mock.job_builder("typed".into());
+    for (step, command) in [
+        (MockJobStepName::Script, "script"),
+        (MockJobStepName::AfterScript, "after"),
+    ] {
+        builder.add_step(
+            step,
+            vec![command.into()],
+            60,
+            MockJobStepWhen::Always,
+            false,
+        );
+    }
+    // The uploader rejects raw artifacts, giving a different failure after both steps.
+    builder.add_artifact(
+        None,
+        false,
+        vec!["file".into()],
+        Some(MockJobArtifactWhen::Always),
+        "archive".into(),
+        Some("raw".into()),
+        None,
+    );
+    let job = builder.build();
+    mock.enqueue_job(job.clone());
+    let (mut runner, subscriber, _dir) = setup_runner(&mock).await;
+    async {
+        let error = JobError {
+            reason: Some(FailureReason::ScriptFailure),
+            exit_code: Some(2),
+        };
+        assert!(
+            runner
+                .request_job(move |_| async move {
+                    Ok(CustomSteps::new(move |commands| {
+                        let result = if commands[0] == "script" {
+                            error
+                        } else {
+                            JobError::default()
+                        };
+                        future::ready(Err(result))
+                    }))
+                })
+                .await
+                .unwrap()
+        );
+        runner.wait_for_space(1).await;
+        assert_eq!(MockJobState::Failed, job.state());
+        assert_eq!(Some("script_failure"), job.failure_reason().as_deref());
+        assert_eq!(Some(2), job.exit_code());
     }
     .with_subscriber(subscriber)
     .await;

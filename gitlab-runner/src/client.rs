@@ -104,12 +104,29 @@ struct JobUpdate<'a> {
     // GitLab records `unknown_failure` when this is left out
     #[serde(skip_serializing_if = "Option::is_none")]
     failure_reason: Option<FailureReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exit_code: Option<i32>,
 }
 
-/// An enum, as GitLab silently stores a reason it does not know as `unknown_failure`
-#[derive(Debug, Clone, Copy, Serialize)]
+impl<'a> JobUpdate<'a> {
+    fn new(token: &'a str, state: JobState, error: Option<crate::JobError>) -> Self {
+        Self {
+            token,
+            state,
+            failure_reason: error.and_then(|e| e.reason),
+            exit_code: error.and_then(|e| e.exit_code),
+        }
+    }
+}
+
+/// Failure reasons recognized by GitLab.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum FailureReason {
+pub enum FailureReason {
+    /// The job script or its inputs failed.
+    ScriptFailure,
+    /// The runner itself failed.
     RunnerSystemFailure,
 }
 
@@ -321,6 +338,7 @@ impl Client {
                 features: FeaturesInfo {
                     refspecs: true,
                     upload_multiple_artifacts: true,
+                    return_exit_code: true,
                     ..Default::default()
                 },
                 metadata: &self.metadata,
@@ -352,7 +370,7 @@ impl Client {
         id: u64,
         token: &str,
         state: JobState,
-        failure_reason: Option<FailureReason>,
+        error: Option<crate::JobError>,
     ) -> Result<JobUpdateReply, Error> {
         let mut url = self.url.clone();
         let id_s = format!("{id}");
@@ -360,11 +378,7 @@ impl Client {
             .unwrap()
             .extend(&["api", "v4", "jobs", &id_s]);
 
-        let update = JobUpdate {
-            token,
-            state,
-            failure_reason,
-        };
+        let update = JobUpdate::new(token, state, error);
 
         let r = self.client.put(url).json(&update).send().await?;
 
@@ -506,6 +520,49 @@ mod test {
     use super::*;
     use gitlab_runner_mock::GitlabRunnerMock;
     use serde_json::json;
+
+    #[test]
+    fn final_update_fields() {
+        use crate::JobError;
+        for (state, error, expected) in [
+            (
+                JobState::Success,
+                None,
+                json!({"state": "success", "token": "t"}),
+            ),
+            (
+                JobState::Running,
+                None,
+                json!({"state": "running", "token": "t"}),
+            ),
+            (
+                JobState::Failed,
+                Some(JobError::default()),
+                json!({"state": "failed", "token": "t"}),
+            ),
+            (
+                JobState::Failed,
+                Some(JobError {
+                    reason: None,
+                    exit_code: Some(3),
+                }),
+                json!({"state": "failed", "token": "t", "exit_code": 3}),
+            ),
+            (
+                JobState::Failed,
+                Some(JobError {
+                    reason: Some(FailureReason::ScriptFailure),
+                    exit_code: Some(1),
+                }),
+                json!({"state": "failed", "token": "t", "exit_code": 1, "failure_reason": "script_failure"}),
+            ),
+        ] {
+            assert_eq!(
+                serde_json::to_value(JobUpdate::new("t", state, error)).unwrap(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn deserialize_variables() {

@@ -96,3 +96,13 @@ curl --request POST "https://GITLAB_URL/api/v4/runners/verify"  \
 ```
 
 This step is optional.
+
+### Reporting a failed job
+
+A handler step or factory can return a `JobError` with a GitLab failure reason,
+an exit code, or both. For example, a failed command can return
+`JobError { reason: Some(FailureReason::ScriptFailure), exit_code: Some(1) }`.
+GitLab uses these values for its retry and allow-failure rules. When migrating
+a 0.4 handler, use `Err(().into())` for a failure without details and change
+any explicit factory error type to `JobError`. The `?` operator converts unit
+errors automatically.

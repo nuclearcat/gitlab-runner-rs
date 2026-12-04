@@ -14,10 +14,7 @@ use crate::job::{Job, JobLog};
 use crate::runlist::{RunList, RunListEntry};
 use crate::uploader::Uploader;
 use crate::{CancellableJobHandler, UploadableFile};
-use crate::{JobResult, Phase};
-
-// The error is the reason sent to GitLab; `None` for handler failures
-type RunResult = Result<(), Option<FailureReason>>;
+use crate::{JobError, JobResult, Phase};
 
 async fn run<F, J, U, Ret>(
     job: Job,
@@ -26,21 +23,21 @@ async fn run<F, J, U, Ret>(
     process: F,
     build_dir: PathBuf,
     cancel_token: CancellationToken,
-) -> RunResult
+) -> JobResult
 where
     F: FnOnce(Job) -> Ret,
     J: CancellableJobHandler<U>,
     U: UploadableFile + Send + 'static,
-    Ret: Future<Output = Result<J, ()>>,
+    Ret: Future<Output = Result<J, JobError>>,
 {
     if let Err(e) = tokio::fs::create_dir(&build_dir).await {
         job.trace(format!("Failed to create build dir: {e}"));
-        return Err(Some(FailureReason::RunnerSystemFailure));
+        return Err(FailureReason::RunnerSystemFailure.into());
     }
-    let mut handler = process(job).await.map_err(|()| None)?;
+    let mut handler = process(job).await?;
 
     let script_result = if !cancel_token.is_cancelled() {
-        let script = response.step(Phase::Script).ok_or(None)?;
+        let script = response.step(Phase::Script).ok_or_else(JobError::default)?;
         let script_result = handler
             .step(&script.script, Phase::Script, &cancel_token)
             .await;
@@ -59,7 +56,7 @@ where
         Ok(())
     };
 
-    let mut overall_result: RunResult = script_result.map_err(|()| None);
+    let mut overall_result = script_result;
 
     if !cancel_token.is_cancelled() {
         for artifact in response.artifacts.iter() {
@@ -138,7 +135,7 @@ async fn process_artifact<J, U>(
     build_dir: &Path,
     response: &JobResponse,
     handler: &mut J,
-) -> RunResult
+) -> JobResult
 where
     J: CancellableJobHandler<U>,
     U: UploadableFile + Send + 'static,
@@ -164,13 +161,13 @@ where
         Err(_) => {
             warn!("Failed to create uploader");
             // The uploader is the crate's own code, not the job's
-            return Err(Some(FailureReason::RunnerSystemFailure));
+            return Err(FailureReason::RunnerSystemFailure.into());
         }
     };
 
     let mut uploaded = 0;
 
-    for file in handler.get_uploadable_files().await.map_err(|()| None)? {
+    for file in handler.get_uploadable_files().await? {
         let file_path = Path::new(&file.get_path().as_ref()).normalize();
 
         if artifact_path_matches(&file_path, &artifact.paths) {
@@ -179,7 +176,7 @@ where
                 .await
             {
                 Ok(mut upload) => {
-                    let mut data = file.get_data().await.map_err(|()| None)?;
+                    let mut data = file.get_data().await?;
                     match futures::io::copy(&mut data, &mut upload).await {
                         Ok(_) => {
                             uploaded += 1;
@@ -187,13 +184,13 @@ where
                         Err(e) => {
                             warn!("Failed to upload file: {:?}", e);
                             // Reading the handler's data may have failed
-                            return Err(None);
+                            return Err(JobError::default());
                         }
                     }
                 }
                 Err(e) => {
                     warn!("Failed to begin new file upload: {:?}", e);
-                    return Err(Some(FailureReason::RunnerSystemFailure));
+                    return Err(FailureReason::RunnerSystemFailure.into());
                 }
             }
         }
@@ -203,7 +200,7 @@ where
         && let Err(e) = uploader.upload().await
     {
         warn!("Failed to upload artifact: {:?}", e);
-        return Err(Some(FailureReason::RunnerSystemFailure));
+        return Err(FailureReason::RunnerSystemFailure.into());
     }
 
     Ok(())
@@ -249,17 +246,12 @@ impl Run {
     async fn update(
         &self,
         state: JobState,
-        failure_reason: Option<FailureReason>,
+        error: Option<JobError>,
         cancel_token: &CancellationToken,
     ) {
         match self
             .client
-            .update_job(
-                self.response.id,
-                &self.response.token,
-                state,
-                failure_reason,
-            )
+            .update_job(self.response.id, &self.response.token, state, error)
             .await
         {
             Ok(_reply) => (),
@@ -313,7 +305,7 @@ impl Run {
         F: FnOnce(Job) -> Ret + Send + Sync + 'static,
         J: CancellableJobHandler<U> + 'static,
         U: UploadableFile + Send + 'static,
-        Ret: Future<Output = Result<J, ()>> + Send + 'static,
+        Ret: Future<Output = Result<J, JobError>> + Send + 'static,
     {
         let cancel_token = CancellationToken::new();
 
@@ -367,13 +359,16 @@ impl Run {
 
         // Don't bother updating the status if cancelled, since it will just fail.
         if !cancel_token.is_cancelled() {
-            let (state, failure_reason) = match result {
+            let (state, error) = match result {
                 Ok(Ok(_)) => (JobState::Success, None),
-                Ok(Err(reason)) => (JobState::Failed, reason),
+                Ok(Err(error)) => (JobState::Failed, Some(error)),
                 // The handler task panicked
-                Err(_) => (JobState::Failed, Some(FailureReason::RunnerSystemFailure)),
+                Err(_) => (
+                    JobState::Failed,
+                    Some(FailureReason::RunnerSystemFailure.into()),
+                ),
             };
-            self.update(state, failure_reason, &cancel_token).await;
+            self.update(state, error, &cancel_token).await;
         }
     }
 }

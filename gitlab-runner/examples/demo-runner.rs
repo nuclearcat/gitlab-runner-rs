@@ -83,7 +83,7 @@ impl Run {
                             Ok(a) => a,
                             Err(e) => {
                                 outputln!("Failed to parse amount: {}\n", e);
-                                return Err(());
+                                return Err(().into());
                             }
                         },
                         _ => self.amount,
@@ -132,12 +132,12 @@ impl Run {
                 }
                 _ => {
                     outputln!("Unknown command\n");
-                    Err(())
+                    Err(().into())
                 }
             }
         } else {
             outputln!("empty command");
-            Err(())
+            Err(().into())
         }
     }
 }

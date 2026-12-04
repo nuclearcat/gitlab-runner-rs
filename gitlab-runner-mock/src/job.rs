@@ -62,6 +62,7 @@ pub(crate) struct MockJobInner {
     state: MockJobState,
     state_updates: u32,
     failure_reason: Option<String>,
+    exit_code: Option<i32>,
     uploaded_artifacts: Vec<MockUploadedJobArtifact>,
     log: Vec<Vec<u8>>,
     log_patches: u32,
@@ -168,6 +169,7 @@ impl MockJob {
                 state: MockJobState::Success,
                 state_updates: 2,
                 failure_reason: None,
+                exit_code: None,
                 uploaded_artifacts: artifacts,
                 log: Vec::new(),
                 log_patches: 0,
@@ -211,6 +213,11 @@ impl MockJob {
     pub fn state_updates(&self) -> u32 {
         let inner = self.inner.lock().unwrap();
         inner.state_updates
+    }
+
+    /// The exit code reported by the runner.
+    pub fn exit_code(&self) -> Option<i32> {
+        self.inner.lock().unwrap().exit_code
     }
 
     /// The `failure_reason` sent with the last job update
@@ -257,9 +264,10 @@ impl MockJob {
         inner.state = state;
     }
 
-    pub(crate) fn set_failure_reason(&self, failure_reason: Option<String>) {
+    pub(crate) fn set_failure(&self, failure_reason: Option<String>, exit_code: Option<i32>) {
         let mut inner = self.inner.lock().unwrap();
         inner.failure_reason = failure_reason;
+        inner.exit_code = exit_code;
     }
 
     pub(crate) fn append_log(
@@ -403,6 +411,7 @@ impl MockJobBuilder {
             state: MockJobState::Pending,
             state_updates: 0,
             failure_reason: None,
+            exit_code: None,
             log: Vec::new(),
             log_patches: 0,
             uploaded_artifacts: Vec::new(),
