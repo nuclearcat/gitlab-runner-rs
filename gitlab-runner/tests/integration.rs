@@ -432,13 +432,7 @@ async fn script_error_takes_precedence_over_after_script_and_upload() {
     };
     for (script, upload, state, reason, code) in [
         (Ok(()), false, MockJobState::Success, None, None),
-        (
-            Ok(()),
-            true,
-            MockJobState::Failed,
-            Some("runner_system_failure"),
-            None,
-        ),
+        (Ok(()), true, MockJobState::Failed, None, None),
         (
             Err(error),
             true,

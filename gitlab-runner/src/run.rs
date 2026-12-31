@@ -165,57 +165,29 @@ where
         return Ok(());
     }
 
-    let mut uploader = match Uploader::new(
+    let mut uploader = Uploader::new(
         client,
         build_dir,
         response.id,
         response.token.clone(),
         artifact,
-    ) {
-        Ok(uploader) => uploader,
-        Err(_) => {
-            warn!("Failed to create uploader");
-            // The uploader is the crate's own code, not the job's
-            return Err(FailureReason::RunnerSystemFailure.into());
-        }
-    };
-
-    let mut uploaded = 0;
-
+    )?;
+    let mut uploaded = false;
     for file in handler.get_uploadable_files().await? {
         let file_path = Path::new(&file.get_path().as_ref()).normalize();
-
-        if artifact_path_matches(&file_path, &artifact.paths) {
-            match uploader
-                .file(file_path.to_string_lossy().into_owned())
-                .await
-            {
-                Ok(mut upload) => {
-                    let mut data = file.get_data().await?;
-                    match futures::io::copy(&mut data, &mut upload).await {
-                        Ok(_) => {
-                            uploaded += 1;
-                        }
-                        Err(e) => {
-                            warn!("Failed to upload file: {:?}", e);
-                            // Reading the handler's data may have failed
-                            return Err(JobError::default());
-                        }
-                    }
-                }
-                Err(e) => {
-                    warn!("Failed to begin new file upload: {:?}", e);
-                    return Err(FailureReason::RunnerSystemFailure.into());
-                }
-            }
+        if !artifact_path_matches(&file_path, &artifact.paths) {
+            continue;
         }
+
+        let upload = uploader
+            .file(file_path.to_string_lossy().into_owned())
+            .await?;
+        upload.copy_from(file.get_data().await?).await?;
+        uploaded = true;
     }
 
-    if uploaded > 0
-        && let Err(e) = uploader.upload().await
-    {
-        warn!("Failed to upload artifact: {:?}", e);
-        return Err(FailureReason::RunnerSystemFailure.into());
+    if uploaded {
+        uploader.upload().await?;
     }
 
     Ok(())

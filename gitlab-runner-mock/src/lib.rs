@@ -210,6 +210,17 @@ impl GitlabRunnerMock {
         self.inner.expected_metadata.lock().unwrap().architecture = Some(architecture.into());
     }
 
+    /// Reject the next artifact upload with the given HTTP status.
+    pub async fn fail_next_artifact_upload(&self, status: http::StatusCode) {
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/api/v4/jobs/\d+/artifacts$"))
+            .respond_with(wiremock::ResponseTemplate::new(status))
+            .with_priority(1)
+            .up_to_n_times(1)
+            .mount(&self.inner.server)
+            .await;
+    }
+
     pub fn set_inject_artifact_download_failures(&self, failure_count: u32) {
         self.inner
             .artifact_downloads_counter

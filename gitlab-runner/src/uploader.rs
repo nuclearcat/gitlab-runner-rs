@@ -1,38 +1,69 @@
 //! Helpers to upload to gitlab
 use std::fs::File;
-use std::future::Future;
 use std::io::{Seek, Write};
 use std::path::Path;
-use std::pin::Pin;
 use std::task::Poll;
 use std::thread;
 
 use flate2::{Compression, GzBuilder};
-use futures::{AsyncWrite, FutureExt, future::BoxFuture};
+use futures::{AsyncRead, AsyncWrite, FutureExt, future::BoxFuture};
 use reqwest::Body;
 use tokio::fs::File as AsyncFile;
-use tokio::sync::mpsc::{self, error::SendError};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::io::ReaderStream;
 use tracing::{error, warn};
+use zip::result::ZipError;
 
-use crate::client::{ArtifactFormat, ArtifactInfo, Client, JobArtifact};
+use crate::client::{ArtifactFormat, ArtifactInfo, Client, Error as ClientError, JobArtifact};
+use crate::{FailureReason, JobError, JobResult};
 
 const DEFAULT_ARTIFACT_NAME: &str = "default";
 
 #[derive(Debug)]
 enum UploadRequest {
-    NewFile(String, oneshot::Sender<std::io::Result<()>>),
-    WriteData(Vec<u8>, oneshot::Sender<std::io::Result<()>>),
-    Finish(oneshot::Sender<std::io::Result<File>>),
+    NewFile(String, oneshot::Sender<JobResult>),
+    WriteData(Vec<u8>, oneshot::Sender<JobResult<usize>>),
+    Finish(oneshot::Sender<JobResult<File>>),
 }
 
-enum UploadFileState<'a> {
-    Idle,
-    Writing(
-        Option<BoxFuture<'a, Result<(), SendError<UploadRequest>>>>,
-        oneshot::Receiver<std::io::Result<()>>,
-    ),
+async fn request<T>(
+    worker: &mpsc::Sender<UploadRequest>,
+    build: impl FnOnce(oneshot::Sender<JobResult<T>>) -> UploadRequest,
+) -> JobResult<T> {
+    let (tx, rx) = oneshot::channel();
+    worker.send(build(tx)).await.map_err(compression_error)?;
+    rx.await.map_err(compression_error)?
+}
+
+fn compression_error(error: impl std::fmt::Display) -> JobError {
+    warn!("Failed to compress artifacts: {error}");
+    FailureReason::RunnerSystemFailure.into()
+}
+
+fn zip_error(error: impl Into<ZipError>) -> JobError {
+    // ZIP also uses I/O errors for limits such as an oversized entry.
+    // Only attribute errors from the underlying file to the runner.
+    match error.into() {
+        ZipError::Io(e) if e.raw_os_error().is_some() => compression_error(e),
+        error => {
+            warn!("Failed to build ZIP archive: {error}");
+            JobError::default()
+        }
+    }
+}
+
+fn upload_error(error: ClientError) -> JobError {
+    warn!("Failed to upload artifacts: {error}");
+    match error {
+        ClientError::Request(e) if e.is_request() || e.is_timeout() || e.is_body() => {
+            FailureReason::RunnerSystemFailure.into()
+        }
+        ClientError::UnexpectedStatus(status) if status.is_server_error() => {
+            FailureReason::RunnerSystemFailure.into()
+        }
+        // A rejected archive (e.g. HTTP 413) may fail again on every retry.
+        _ => JobError::default(),
+    }
 }
 
 fn zip_thread(temp: File, mut rx: mpsc::Receiver<UploadRequest>) {
@@ -40,83 +71,60 @@ fn zip_thread(temp: File, mut rx: mpsc::Receiver<UploadRequest>) {
     let options =
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
 
-    loop {
-        if let Some(request) = rx.blocking_recv() {
-            match request {
-                UploadRequest::NewFile(s, tx) => {
-                    let r = zip.start_file(s, options);
-                    tx.send(r.map_err(std::io::Error::other))
-                        .expect("Couldn't send reply");
-                }
-                UploadRequest::WriteData(v, tx) => {
-                    let r = zip.write(&v);
-                    tx.send(r.and(Ok(()))).expect("Couldn't send reply");
-                }
-                UploadRequest::Finish(tx) => {
-                    let r = zip.finish();
-                    let reply = match r {
-                        Ok(mut file) => file.rewind().map(|()| file),
-                        Err(e) => Err(std::io::Error::other(e)),
-                    };
-                    tx.send(reply).expect("Couldn't send finished zip");
-                    return;
-                }
+    while let Some(request) = rx.blocking_recv() {
+        match request {
+            UploadRequest::NewFile(s, tx) => {
+                let _ = tx.send(zip.start_file(s, options).map_err(zip_error));
             }
-        } else {
-            return;
+            UploadRequest::WriteData(v, tx) => {
+                let _ = tx.send(zip.write(&v).map_err(zip_error));
+            }
+            UploadRequest::Finish(tx) => {
+                let reply = zip.finish().map_err(zip_error).and_then(|mut file| {
+                    file.rewind().map_err(compression_error)?;
+                    Ok(file)
+                });
+                let _ = tx.send(reply);
+                return;
+            }
         }
     }
 }
 
 fn gzip_thread(mut temp: File, mut rx: mpsc::Receiver<UploadRequest>) {
-    let mut gz = match rx.blocking_recv() {
-        Some(UploadRequest::NewFile(s, tx)) => {
-            tx.send(Ok(())).expect("Couldn't send reply");
-            GzBuilder::new()
-                .filename(s)
-                .write(&mut temp, Compression::default())
-        }
-        Some(UploadRequest::WriteData(_, tx)) => {
-            tx.send(Err(std::io::Error::other("no file open")))
-                .expect("Couldn't send reply");
-            return;
-        }
-        Some(UploadRequest::Finish(tx)) => {
-            tx.send(Err(std::io::Error::other("no file open")))
-                .expect("Couldn't send reply");
-            return;
-        }
-        None => {
-            return;
-        }
+    let Some(UploadRequest::NewFile(name, tx)) = rx.blocking_recv() else {
+        return;
     };
+    // GzBuilder::filename panics on an embedded NUL.
+    if name.contains('\0') {
+        warn!("Invalid gzip filename");
+        let _ = tx.send(Err(JobError::default()));
+        return;
+    }
+    let mut gz = GzBuilder::new()
+        .filename(name)
+        .write(&mut temp, Compression::default());
+    let _ = tx.send(Ok(()));
 
-    loop {
-        if let Some(request) = rx.blocking_recv() {
-            match request {
-                UploadRequest::NewFile(_, tx) => {
-                    tx.send(Err(std::io::Error::other(
-                        "multiple files not permitted in gzip",
-                    )))
-                    .expect("Couldn't send reply");
-                    return;
-                }
-                UploadRequest::WriteData(v, tx) => {
-                    let r = gz.write(&v);
-                    tx.send(r.and(Ok(()))).expect("Couldn't send reply");
-                }
-                UploadRequest::Finish(tx) => {
-                    let r = gz.finish();
-                    let reply = match r {
-                        Ok(_) => temp.rewind().map(|()| temp),
-                        Err(e) => Err(std::io::Error::other(e)),
-                    };
-                    tx.send(reply).expect("Couldn't send finished gzip");
-                    return;
-                }
+    while let Some(request) = rx.blocking_recv() {
+        match request {
+            UploadRequest::NewFile(_, tx) => {
+                warn!("Multiple files are not permitted in a gzip artifact");
+                let _ = tx.send(Err(JobError::default()));
+                return;
             }
-        } else {
-            return;
+            UploadRequest::WriteData(v, tx) => {
+                let _ = tx.send(gz.write(&v).map_err(compression_error));
+            }
+            UploadRequest::Finish(tx) => {
+                let reply = gz
+                    .finish()
+                    .and_then(|file| file.rewind())
+                    .map(|()| temp)
+                    .map_err(compression_error);
+                let _ = tx.send(reply);
+                return;
+            }
         }
     }
 }
@@ -124,7 +132,20 @@ fn gzip_thread(mut temp: File, mut rx: mpsc::Receiver<UploadRequest>) {
 /// Single file to be uploaded
 pub struct UploadFile<'a> {
     tx: &'a mpsc::Sender<UploadRequest>,
-    state: UploadFileState<'a>,
+    pending: Option<BoxFuture<'a, JobResult<usize>>>,
+    write_error: Option<JobError>,
+}
+
+impl UploadFile<'_> {
+    pub(crate) async fn copy_from(mut self, data: impl AsyncRead + Unpin) -> JobResult {
+        // copy() returns a single I/O error for either side. Only a failed
+        // write is ours. A failed read comes from the handler.
+        futures::io::copy(data, &mut self).await.map_err(|e| {
+            warn!("Failed to upload file: {e}");
+            self.write_error.unwrap_or_default()
+        })?;
+        Ok(())
+    }
 }
 
 impl AsyncWrite for UploadFile<'_> {
@@ -134,29 +155,16 @@ impl AsyncWrite for UploadFile<'_> {
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         let this = self.get_mut();
-        loop {
-            match this.state {
-                UploadFileState::Idle => {
-                    let (tx, rx) = oneshot::channel();
-                    let send = this
-                        .tx
-                        .send(UploadRequest::WriteData(Vec::from(buf), tx))
-                        .boxed();
-                    this.state = UploadFileState::Writing(Some(send), rx)
-                }
-                UploadFileState::Writing(ref mut send, ref mut rx) => {
-                    if let Some(f) = send {
-                        // TODO error handling
-                        let _r = futures::ready!(f.as_mut().poll(cx));
-                        *send = None;
-                    } else {
-                        let _r = futures::ready!(Pin::new(rx).poll(cx));
-                        this.state = UploadFileState::Idle;
-                        return Poll::Ready(Ok(buf.len()));
-                    }
-                }
-            }
-        }
+        let write = this.pending.get_or_insert_with(|| {
+            let data = buf.to_vec();
+            request(this.tx, |tx| UploadRequest::WriteData(data, tx)).boxed()
+        });
+        let result = futures::ready!(write.poll_unpin(cx));
+        this.pending = None;
+        Poll::Ready(result.map_err(|error| {
+            this.write_error = Some(error);
+            std::io::Error::other(error)
+        }))
     }
 
     fn poll_flush(
@@ -199,23 +207,23 @@ impl<'a> Uploader<'a> {
         job_id: u64,
         job_token: String,
         artifact: &'a JobArtifact,
-    ) -> Result<Self, ()> {
-        let temp = tempfile::tempfile_in(build_dir)
-            .map_err(|e| warn!("Failed to create artifacts temp file: {:?}", e))?;
-
-        let (tx, rx) = mpsc::channel(2);
-        match artifact.artifact_format {
-            ArtifactFormat::Zip => {
-                thread::spawn(move || zip_thread(temp, rx));
-            }
-            ArtifactFormat::Gzip => {
-                thread::spawn(move || gzip_thread(temp, rx));
-            }
+    ) -> JobResult<Self> {
+        let compress = match artifact.artifact_format {
+            ArtifactFormat::Zip => zip_thread,
+            ArtifactFormat::Gzip => gzip_thread,
             ArtifactFormat::Raw => {
                 error!("Raw artifacts are currently unsupported.");
-                return Err(());
+                return Err(JobError::default());
             }
-        }
+        };
+        let temp = tempfile::tempfile_in(build_dir).map_err(|e| {
+            warn!("Failed to create artifacts temp file: {e}");
+            FailureReason::RunnerSystemFailure
+        })?;
+        let (tx, rx) = mpsc::channel(2);
+        thread::Builder::new()
+            .spawn(move || compress(temp, rx))
+            .map_err(compression_error)?;
         Ok(Self {
             client,
             job_id,
@@ -226,45 +234,17 @@ impl<'a> Uploader<'a> {
     }
 
     /// Create a new file to be uploaded
-    pub(crate) async fn file(&mut self, name: String) -> Result<UploadFile<'_>, ()> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(UploadRequest::NewFile(name, tx))
-            .await
-            .expect("Failed to create file");
-        match rx.await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) => {
-                warn!("Failed to create compressed artifact file: {:?}", err);
-                Err(())
-            }
-            Err(_) => {
-                warn!("Failed to compress artifacts: thread died");
-                Err(())
-            }
-        }?;
-
+    pub(crate) async fn file(&mut self, name: String) -> JobResult<UploadFile<'_>> {
+        request(&self.tx, |tx| UploadRequest::NewFile(name, tx)).await?;
         Ok(UploadFile {
             tx: &self.tx,
-            state: UploadFileState::Idle,
+            pending: None,
+            write_error: None,
         })
     }
 
-    pub(crate) async fn upload(self) -> Result<(), ()> {
-        let (tx, rx) = oneshot::channel();
-        self.tx.send(UploadRequest::Finish(tx)).await.unwrap();
-        let file = AsyncFile::from_std(match rx.await {
-            Ok(Ok(file)) => Ok(file),
-            Ok(Err(err)) => {
-                warn!("Failed to compress artifacts: {:?}", err);
-                Err(())
-            }
-            Err(_) => {
-                warn!("Failed to compress artifacts: thread died");
-                Err(())
-            }
-        }?);
-
+    pub(crate) async fn upload(self) -> JobResult {
+        let file = AsyncFile::from_std(request(&self.tx, UploadRequest::Finish).await?);
         let reader = ReaderStream::new(file);
         self.client
             .upload_artifact(
@@ -282,8 +262,94 @@ impl<'a> Uploader<'a> {
                 Body::wrap_stream(reader),
             )
             .await
-            .map_err(|e| {
-                warn!("Failed to upload artifacts: {:?}", e);
-            })
+            .map_err(upload_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::TryStreamExt;
+
+    #[test]
+    fn zip_limits_are_unclassified() {
+        assert_eq!(
+            zip_error(std::io::Error::other("archive limit")),
+            JobError::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_distinguishes_handler_reads_from_worker_failures() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let file = || UploadFile {
+            tx: &tx,
+            pending: None,
+            write_error: None,
+        };
+        let data = futures::stream::iter([Err::<Vec<u8>, _>(std::io::Error::other("read failed"))])
+            .into_async_read();
+        assert_eq!(file().copy_from(data).await, Err(JobError::default()));
+
+        let failed_write = async {
+            let Some(UploadRequest::WriteData(_, reply)) = rx.recv().await else {
+                panic!("expected a write");
+            };
+            reply.send(Err(compression_error("disk full"))).unwrap();
+        };
+        let (result, ()) = tokio::join!(file().copy_from(b"data".as_slice()), failed_write);
+        assert_eq!(result, Err(FailureReason::RunnerSystemFailure.into()));
+
+        drop(rx);
+        assert_eq!(
+            file().copy_from(b"data".as_slice()).await,
+            Err(FailureReason::RunnerSystemFailure.into())
+        );
+    }
+
+    #[tokio::test]
+    async fn archive_inputs_are_distinct_from_temporary_file_errors() {
+        let client = Client::new(
+            "https://example.invalid/".parse().unwrap(),
+            "token".into(),
+            "system".into(),
+            Default::default(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut artifact = JobArtifact {
+            name: None,
+            untracked: false,
+            paths: vec![],
+            when: Default::default(),
+            artifact_type: "archive".into(),
+            artifact_format: ArtifactFormat::Zip,
+            expire_in: None,
+        };
+        assert_eq!(
+            Uploader::new(
+                client.clone(),
+                &dir.path().join("missing"),
+                1,
+                "t".into(),
+                &artifact
+            )
+            .err(),
+            Some(FailureReason::RunnerSystemFailure.into())
+        );
+
+        let mut zip = Uploader::new(client.clone(), dir.path(), 1, "t".into(), &artifact).unwrap();
+        zip.file("duplicate".into()).await.unwrap();
+        assert_eq!(
+            zip.file("duplicate".into()).await.err(),
+            Some(JobError::default())
+        );
+        drop(zip);
+
+        artifact.artifact_format = ArtifactFormat::Gzip;
+        let mut gzip = Uploader::new(client, dir.path(), 1, "t".into(), &artifact).unwrap();
+        assert_eq!(
+            gzip.file("invalid\0name".into()).await.err(),
+            Some(JobError::default())
+        );
     }
 }

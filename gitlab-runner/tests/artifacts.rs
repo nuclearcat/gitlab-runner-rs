@@ -2,13 +2,17 @@ use std::borrow::Cow;
 use std::io::Read;
 
 use flate2::read::GzDecoder;
+use reqwest::StatusCode;
 use tracing::instrument::WithSubscriber;
 use tracing_subscriber::Registry;
 use tracing_subscriber::layer::SubscriberExt;
 use zip::ZipArchive;
 
 use gitlab_runner::job::Job;
-use gitlab_runner::{GitlabLayer, JobHandler, JobResult, Phase, RunnerBuilder, UploadableFile};
+use gitlab_runner::{
+    FailureReason, GitlabLayer, JobError, JobHandler, JobResult, Phase, RunnerBuilder,
+    UploadableFile,
+};
 use gitlab_runner_mock::{
     GitlabRunnerMock, MockJobArtifactWhen, MockJobState, MockJobStepName, MockJobStepWhen,
 };
@@ -40,12 +44,12 @@ impl UploadableFile for TestFile {
     }
 }
 
-struct Upload();
+struct Upload(JobResult);
 
 #[async_trait::async_trait]
 impl JobHandler<TestFile> for Upload {
     async fn step(&mut self, _script: &[String], _phase: Phase) -> JobResult {
-        Ok(())
+        self.0
     }
 
     async fn get_uploadable_files(
@@ -151,7 +155,7 @@ async fn upload_download() {
     async {
         // Upload job comes first
         let got_job = runner
-            .request_job(|_job| async move { Ok(Upload()) })
+            .request_job(|_job| async move { Ok(Upload(Ok(()))) })
             .await
             .unwrap();
         assert!(got_job);
@@ -229,7 +233,7 @@ async fn multiple_upload() {
 
     async {
         let got_job = runner
-            .request_job(|_job| async move { Ok(Upload()) })
+            .request_job(|_job| async move { Ok(Upload(Ok(()))) })
             .await
             .unwrap();
         assert!(got_job);
@@ -299,4 +303,85 @@ async fn multiple_upload() {
     }
     .with_subscriber(subscriber)
     .await;
+}
+
+async fn failed_upload(
+    format: &str,
+    status: Option<StatusCode>,
+    script: JobResult,
+) -> gitlab_runner_mock::MockJob {
+    let mock = GitlabRunnerMock::start().await;
+    if let Some(status) = status {
+        mock.fail_next_artifact_upload(status).await;
+    }
+
+    let mut builder = mock.job_builder("upload".into());
+    builder.add_step(
+        MockJobStepName::Script,
+        vec!["script".into()],
+        60,
+        MockJobStepWhen::OnSuccess,
+        false,
+    );
+    // Matches both "test" and "test2" from Upload.
+    builder.add_artifact(
+        None,
+        false,
+        vec!["test*".into()],
+        Some(MockJobArtifactWhen::Always),
+        if format == "gzip" { "junit" } else { "archive" }.into(),
+        Some(format.into()),
+        None,
+    );
+    let job = builder.build();
+    mock.enqueue_job(job.clone());
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_, jobs) = GitlabLayer::new::<Registry>();
+    let mut runner = RunnerBuilder::new(mock.uri(), mock.runner_token(), dir.path(), jobs)
+        .build()
+        .await;
+    assert!(
+        runner
+            .request_job(move |_| async move { Ok(Upload(script)) })
+            .await
+            .unwrap()
+    );
+    runner.drain().await;
+    assert_eq!(job.state(), MockJobState::Failed);
+    assert_eq!(job.uploaded_artifacts().count(), 0);
+    job
+}
+
+#[tokio::test]
+async fn multiple_files_in_gzip_are_unclassified() {
+    let job = failed_upload("gzip", None, Ok(())).await;
+    assert_eq!(job.failure_reason(), None);
+    assert_eq!(job.exit_code(), None);
+}
+
+#[tokio::test]
+async fn upload_failure_distinguishes_rejection_from_outage() {
+    for (status, reason) in [
+        (StatusCode::PAYLOAD_TOO_LARGE, None),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("runner_system_failure"),
+        ),
+    ] {
+        let job = failed_upload("zip", Some(status), Ok(())).await;
+        assert_eq!(job.failure_reason().as_deref(), reason, "{status}");
+        assert_eq!(job.exit_code(), None);
+    }
+}
+
+#[tokio::test]
+async fn script_error_survives_upload_outage() {
+    let error = JobError {
+        reason: Some(FailureReason::ScriptFailure),
+        exit_code: Some(7),
+    };
+    let job = failed_upload("zip", Some(StatusCode::SERVICE_UNAVAILABLE), Err(error)).await;
+    assert_eq!(job.failure_reason().as_deref(), Some("script_failure"));
+    assert_eq!(job.exit_code(), Some(7));
 }

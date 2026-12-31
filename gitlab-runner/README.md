@@ -95,6 +95,13 @@ It omits unknown fields, including both fields for `JobError::default()`.
 A failed script takes precedence over a subsequent artifact upload failure.
 The result of `after_script` is ignored.
 
+Artifact upload failures report `runner_system_failure` for temporary file
+errors, compression worker failures, transport failures and HTTP 5xx responses.
+The runner leaves the reason and exit code unset for unsupported raw artifacts,
+multiple files in one gzip artifact, invalid ZIP entries, handler read errors
+and HTTP 4xx responses such as a rejected oversized upload (413). These still
+fail the job without matching a `retry:when` rule for `runner_system_failure`.
+
 The runner checks `features.failure_reasons` on each job. Older GitLab
 instances receive `runner_system_failure` for image pulls, external dependency
 failures and unavailable runtime environments, `script_failure` for runner
