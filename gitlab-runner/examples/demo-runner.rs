@@ -7,7 +7,8 @@ use futures::AsyncRead;
 use futures::io::Cursor;
 use gitlab_runner::job::Job;
 use gitlab_runner::{
-    GitlabLayer, JobHandler, JobResult, Phase, RunnerBuilder, UploadableFile, outputln,
+    FailureReason, GitlabLayer, JobHandler, JobResult, Phase, RunnerBuilder, UploadableFile,
+    outputln,
 };
 use serde::Deserialize;
 use tokio::signal::unix::{SignalKind, signal};
@@ -83,7 +84,7 @@ impl Run {
                             Ok(a) => a,
                             Err(e) => {
                                 outputln!("Failed to parse amount: {}\n", e);
-                                return Err(());
+                                return Err(FailureReason::ScriptFailure.into());
                             }
                         },
                         _ => self.amount,
@@ -132,12 +133,12 @@ impl Run {
                 }
                 _ => {
                     outputln!("Unknown command\n");
-                    Err(())
+                    Err(FailureReason::ScriptFailure.into())
                 }
             }
         } else {
             outputln!("empty command");
-            Err(())
+            Err(FailureReason::ScriptFailure.into())
         }
     }
 }
@@ -250,7 +251,10 @@ async fn main() -> Result<()> {
         .run(
             move |job| async move {
                 let amount = match job.variable("AMOUNT") {
-                    Some(v) => v.value().parse().expect("Amount not a number"),
+                    Some(v) => v.value().parse().map_err(|_| {
+                        outputln!("AMOUNT must be a number between 0 and 255");
+                        FailureReason::ScriptFailure
+                    })?,
                     _ => 1u8,
                 };
 

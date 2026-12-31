@@ -49,9 +49,38 @@ macro_rules! outputln {
     };
 }
 
-/// Result type for various stagings of a jobs
-pub type JobResult = Result<(), ()>;
-pub use client::Phase;
+pub use client::{FailureReason, Phase};
+
+/// Details to report to GitLab when a job step or the handler factory fails.
+///
+/// Both fields are optional. Use [`JobError::default()`] or convert `()` for an
+/// unclassified failure. A [`FailureReason`] converts to an error without a code.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("job failed (reason {reason:?}, exit code {exit_code:?})")]
+pub struct JobError {
+    /// GitLab failure reason used by `retry:when`.
+    pub reason: Option<FailureReason>,
+    /// Exit code used by GitLab retry and allow-failure rules.
+    pub exit_code: Option<i32>,
+}
+
+impl From<()> for JobError {
+    fn from((): ()) -> Self {
+        Self::default()
+    }
+}
+
+impl From<FailureReason> for JobError {
+    fn from(reason: FailureReason) -> Self {
+        Self {
+            reason: Some(reason),
+            exit_code: None,
+        }
+    }
+}
+
+/// Result of a handler step (`JobResult`) or factory (`JobResult<Handler>`).
+pub type JobResult<T = ()> = Result<T, JobError>;
 
 /// A file that a [`JobHandler`] is willing to upload to the server
 ///
@@ -395,7 +424,8 @@ impl Runner {
     /// This does a single poll of gitlab for a new job. If a new job received a new asynchronous
     /// task is spawned for processing the job. The passed `process` function is called to create a
     /// the actual job handler. Returns whether or not a job was received or an error if polling
-    /// gitlab failed.
+    /// gitlab failed. If the factory returns a [`JobError`], the runner reports
+    /// it to GitLab without running any steps.
     ///
     /// Note that this function is not cancel safe. If the future gets cancelled gitlab might have
     /// provided a job for which processing didn't start yet.
@@ -404,7 +434,7 @@ impl Runner {
         F: FnOnce(Job) -> Ret + Sync + Send + 'static,
         J: CancellableJobHandler<U> + Send + 'static,
         U: UploadableFile + Send + 'static,
-        Ret: Future<Output = Result<J, ()>> + Send + 'static,
+        Ret: Future<Output = JobResult<J>> + Send + 'static,
     {
         let response = self.client.request_job().await?;
         if let Some(response) = response {
@@ -443,7 +473,7 @@ impl Runner {
         F: Fn(Job) -> Ret + Sync + Send + 'static + Clone,
         J: CancellableJobHandler<U> + Send + 'static,
         U: UploadableFile + Send + 'static,
-        Ret: Future<Output = Result<J, ()>> + Send + 'static,
+        Ret: Future<Output = JobResult<J>> + Send + 'static,
     {
         loop {
             self.wait_for_space(maximum).await;

@@ -14,19 +14,7 @@ use crate::job::{Job, JobLog};
 use crate::runlist::{RunList, RunListEntry};
 use crate::uploader::Uploader;
 use crate::{CancellableJobHandler, UploadableFile};
-use crate::{JobResult, Phase};
-
-#[derive(Debug, thiserror::Error)]
-enum RunError {
-    #[error("job handler failed")]
-    HandlerFailure,
-    #[error("job has no script step")]
-    MissingScript,
-    #[error("failed to copy artifact data")]
-    ArtifactCopy,
-    #[error("runner system failure")]
-    RunnerSystemFailure,
-}
+use crate::{JobError, JobResult, Phase};
 
 async fn run<F, J, U, Ret>(
     job: Job,
@@ -35,69 +23,82 @@ async fn run<F, J, U, Ret>(
     process: F,
     build_dir: PathBuf,
     cancel_token: CancellationToken,
-) -> Result<(), RunError>
+) -> JobResult
 where
     F: FnOnce(Job) -> Ret,
     J: CancellableJobHandler<U>,
     U: UploadableFile + Send + 'static,
-    Ret: Future<Output = Result<J, ()>>,
+    Ret: Future<Output = JobResult<J>>,
 {
     if let Err(e) = tokio::fs::create_dir(&build_dir).await {
         job.trace(format!("Failed to create build dir: {e}"));
-        return Err(RunError::RunnerSystemFailure);
+        return Err(FailureReason::RunnerSystemFailure.into());
     }
-    let mut handler = process(job).await.map_err(|()| RunError::HandlerFailure)?;
-
-    let script_result = if !cancel_token.is_cancelled() {
-        let script = response
-            .step(Phase::Script)
-            .ok_or(RunError::MissingScript)?;
-        let script_result = handler
-            .step(&script.script, Phase::Script, &cancel_token)
-            .await;
-
-        if !cancel_token.is_cancelled()
-            && let Some(after) = response.step(Phase::AfterScript)
-        {
-            // gitlab ignores the after_script result; so do the same
-            let _ = handler
-                .step(&after.script, Phase::AfterScript, &cancel_token)
-                .await;
+    let result = match process(job).await {
+        Ok(mut handler) => {
+            let result =
+                run_steps(&mut handler, &client, &response, &build_dir, &cancel_token).await;
+            handler.cleanup().await;
+            result
         }
-
-        script_result
-    } else {
-        Ok(())
+        Err(error) => Err(error),
     };
-
-    let mut overall_result = script_result.map_err(|()| RunError::HandlerFailure);
-
-    if !cancel_token.is_cancelled() {
-        for artifact in response.artifacts.iter() {
-            if let Err(error) = process_artifact(
-                artifact,
-                script_result,
-                client.clone(),
-                build_dir.as_ref(),
-                response.as_ref(),
-                &mut handler,
-            )
-            .await
-            {
-                // A failed script stays the failure that is reported.
-                overall_result = overall_result.and(Err(error));
-                break;
-            }
-        }
-    }
-
-    handler.cleanup().await;
 
     if let Err(e) = tokio::fs::remove_dir_all(build_dir).await {
         warn!("Failed to remove build dir: {}", e);
     }
 
-    overall_result
+    result
+}
+
+async fn run_steps<J, U>(
+    handler: &mut J,
+    client: &Client,
+    response: &JobResponse,
+    build_dir: &Path,
+    cancel_token: &CancellationToken,
+) -> JobResult
+where
+    J: CancellableJobHandler<U>,
+    U: UploadableFile + Send + 'static,
+{
+    if cancel_token.is_cancelled() {
+        return Ok(());
+    }
+    let script = response.step(Phase::Script).ok_or_else(JobError::default)?;
+    let script_result = handler
+        .step(&script.script, Phase::Script, cancel_token)
+        .await;
+
+    if !cancel_token.is_cancelled()
+        && let Some(after) = response.step(Phase::AfterScript)
+    {
+        // GitLab ignores the after_script result.
+        let _ = handler
+            .step(&after.script, Phase::AfterScript, cancel_token)
+            .await;
+    }
+
+    for artifact in &response.artifacts {
+        if cancel_token.is_cancelled() {
+            break;
+        }
+        if let Err(error) = process_artifact(
+            artifact,
+            script_result,
+            client.clone(),
+            build_dir,
+            response,
+            handler,
+        )
+        .await
+        {
+            // Preserve the script error if both the script and upload failed.
+            return script_result.and(Err(error));
+        }
+    }
+
+    script_result
 }
 
 fn artifact_path_matches<I: IntoIterator>(file_path: &Path, patterns: I) -> bool
@@ -149,7 +150,7 @@ async fn process_artifact<J, U>(
     build_dir: &Path,
     response: &JobResponse,
     handler: &mut J,
-) -> Result<(), RunError>
+) -> JobResult
 where
     J: CancellableJobHandler<U>,
     U: UploadableFile + Send + 'static,
@@ -175,17 +176,13 @@ where
         Err(_) => {
             warn!("Failed to create uploader");
             // The uploader is the crate's own code, not the job's
-            return Err(RunError::RunnerSystemFailure);
+            return Err(FailureReason::RunnerSystemFailure.into());
         }
     };
 
     let mut uploaded = 0;
 
-    for file in handler
-        .get_uploadable_files()
-        .await
-        .map_err(|()| RunError::HandlerFailure)?
-    {
+    for file in handler.get_uploadable_files().await? {
         let file_path = Path::new(&file.get_path().as_ref()).normalize();
 
         if artifact_path_matches(&file_path, &artifact.paths) {
@@ -194,10 +191,7 @@ where
                 .await
             {
                 Ok(mut upload) => {
-                    let mut data = file
-                        .get_data()
-                        .await
-                        .map_err(|()| RunError::HandlerFailure)?;
+                    let mut data = file.get_data().await?;
                     match futures::io::copy(&mut data, &mut upload).await {
                         Ok(_) => {
                             uploaded += 1;
@@ -205,13 +199,13 @@ where
                         Err(e) => {
                             warn!("Failed to upload file: {:?}", e);
                             // Reading the handler's data may have failed
-                            return Err(RunError::ArtifactCopy);
+                            return Err(JobError::default());
                         }
                     }
                 }
                 Err(e) => {
                     warn!("Failed to begin new file upload: {:?}", e);
-                    return Err(RunError::RunnerSystemFailure);
+                    return Err(FailureReason::RunnerSystemFailure.into());
                 }
             }
         }
@@ -221,7 +215,7 @@ where
         && let Err(e) = uploader.upload().await
     {
         warn!("Failed to upload artifact: {:?}", e);
-        return Err(RunError::RunnerSystemFailure);
+        return Err(FailureReason::RunnerSystemFailure.into());
     }
 
     Ok(())
@@ -264,20 +258,10 @@ impl Run {
         interval
     }
 
-    async fn update(
-        &self,
-        state: JobState,
-        failure_reason: Option<FailureReason>,
-        cancel_token: &CancellationToken,
-    ) {
+    async fn update(&self, state: JobState, cancel_token: &CancellationToken) {
         match self
             .client
-            .update_job(
-                self.response.id,
-                &self.response.token,
-                state,
-                failure_reason,
-            )
+            .update_job(self.response.id, &self.response.token, state)
             .await
         {
             Ok(_reply) => (),
@@ -331,7 +315,7 @@ impl Run {
         F: FnOnce(Job) -> Ret + Send + Sync + 'static,
         J: CancellableJobHandler<U> + 'static,
         U: UploadableFile + Send + 'static,
-        Ret: Future<Output = Result<J, ()>> + Send + 'static,
+        Ret: Future<Output = JobResult<J>> + Send + 'static,
     {
         let cancel_token = CancellationToken::new();
 
@@ -370,7 +354,7 @@ impl Run {
                         self.last_alive = now;
                     } else if now - self.last_alive > KEEPALIVE_INTERVAL {
                         // In case of errors another update will be sent at the next tick
-                        self.update(JobState::Running, None, &cancel_token).await;
+                        self.update(JobState::Running, &cancel_token).await;
                         self.last_alive = now;
                     }
                 },
@@ -385,16 +369,10 @@ impl Run {
 
         // Don't bother updating the status if cancelled, since it will just fail.
         if !cancel_token.is_cancelled() {
-            let (state, failure_reason) = match result {
-                Ok(Ok(_)) => (JobState::Success, None),
-                Ok(Err(
-                    RunError::HandlerFailure | RunError::MissingScript | RunError::ArtifactCopy,
-                )) => (JobState::Failed, None),
-                Ok(Err(RunError::RunnerSystemFailure)) | Err(_) => {
-                    (JobState::Failed, Some(FailureReason::RunnerSystemFailure))
-                }
-            };
-            self.update(state, failure_reason, &cancel_token).await;
+            // A panic in the handler task is a runner failure.
+            let result = result.unwrap_or_else(|_| Err(FailureReason::RunnerSystemFailure.into()));
+            self.update(self.response.final_state(result), &cancel_token)
+                .await;
         }
     }
 }

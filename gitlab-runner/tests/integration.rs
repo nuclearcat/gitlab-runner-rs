@@ -1,8 +1,11 @@
 use futures::future;
 use gitlab_runner::job::Job;
-use gitlab_runner::{GitlabLayer, JobHandler, JobResult, Phase, Runner, RunnerBuilder, outputln};
+use gitlab_runner::{
+    FailureReason, GitlabLayer, JobError, JobHandler, JobResult, Phase, Runner, RunnerBuilder,
+    outputln,
+};
 use gitlab_runner_mock::{
-    GitlabRunnerMock, MockJob, MockJobState, MockJobStepName, MockJobStepWhen,
+    GitlabRunnerMock, MockJob, MockJobArtifactWhen, MockJobState, MockJobStepName, MockJobStepWhen,
 };
 use std::fmt::Debug;
 use std::future::Future;
@@ -31,7 +34,7 @@ struct SimpleRun<S> {
 }
 
 impl SimpleRun<future::Ready<JobResult>> {
-    async fn dummy(result: JobResult) -> Result<SimpleRun<future::Ready<JobResult>>, ()> {
+    async fn dummy(result: JobResult) -> JobResult<Self> {
         Ok(Self {
             step: Some(future::ready(result)),
         })
@@ -293,6 +296,8 @@ async fn job_success() {
         assert!(got_job);
         runner.wait_for_space(1).await;
         assert_eq!(MockJobState::Success, job.state());
+        assert_eq!(job.failure_reason(), None);
+        assert_eq!(job.exit_code(), None);
     }
     .with_subscriber(subscriber)
     .await;
@@ -341,16 +346,141 @@ async fn job_fail() {
     let (mut runner, subscriber, _dir) = setup_runner(&mock).await;
     async {
         let got_job = runner
-            .request_job(|_job| SimpleRun::dummy(Err(())))
+            .request_job(|_job| SimpleRun::dummy(Err(().into())))
             .await
             .unwrap();
         assert!(got_job);
         runner.wait_for_space(1).await;
         assert_eq!(MockJobState::Failed, job.state());
         assert_eq!(None, job.failure_reason());
+        assert_eq!(None, job.exit_code());
     }
     .with_subscriber(subscriber)
     .await;
+}
+
+#[tokio::test]
+async fn factory_failure_reports_fallback_and_cleans_up() {
+    let mock = GitlabRunnerMock::start().await;
+    let job = mock.add_dummy_job("factory".into());
+    let (mut runner, _subscriber, dir) = setup_runner(&mock).await;
+    let error = JobError {
+        reason: Some(FailureReason::RunnerExternalDependencyFailure),
+        exit_code: Some(4),
+    };
+    // The mock GitLab instance does not advertise this newer reason.
+    let got_job = runner
+        .request_job(move |_| future::err::<SimpleRun<future::Ready<JobResult>>, _>(error))
+        .await
+        .unwrap();
+    assert!(got_job);
+    runner.drain().await;
+    assert_eq!(job.state(), MockJobState::Failed);
+    assert_eq!(
+        job.failure_reason().as_deref(),
+        Some("runner_system_failure")
+    );
+    assert_eq!(job.exit_code(), Some(4));
+    assert!(!dir.path().join(job.id().to_string()).exists());
+}
+
+#[tokio::test]
+async fn build_directory_failure() {
+    let mock = GitlabRunnerMock::start().await;
+    let job = mock.add_dummy_job("build dir".into());
+    let (mut runner, _subscriber, dir) = setup_runner(&mock).await;
+    let path = dir.path().join(job.id().to_string());
+    std::fs::create_dir(&path).unwrap();
+    assert!(
+        runner
+            .request_job(|_| SimpleRun::dummy(Ok(())))
+            .await
+            .unwrap()
+    );
+    runner.drain().await;
+    assert_eq!(job.state(), MockJobState::Failed);
+    assert_eq!(
+        job.failure_reason().as_deref(),
+        Some("runner_system_failure")
+    );
+    assert_eq!(job.exit_code(), None);
+    assert!(path.exists());
+}
+
+#[tokio::test]
+async fn script_error_takes_precedence_over_after_script_and_upload() {
+    let mock = GitlabRunnerMock::start().await;
+    let (mut runner, subscriber, _dir) = setup_runner(&mock).await;
+    let subscriber = tracing::Dispatch::new(subscriber);
+    let error = JobError {
+        reason: Some(FailureReason::ScriptFailure),
+        exit_code: Some(2),
+    };
+    for (script, upload, state, reason, code) in [
+        (Ok(()), false, MockJobState::Success, None, None),
+        (
+            Ok(()),
+            true,
+            MockJobState::Failed,
+            Some("runner_system_failure"),
+            None,
+        ),
+        (
+            Err(error),
+            true,
+            MockJobState::Failed,
+            Some("script_failure"),
+            Some(2),
+        ),
+    ] {
+        let mut builder = mock.job_builder("steps".into());
+        for (step, command) in [
+            (MockJobStepName::Script, "script"),
+            (MockJobStepName::AfterScript, "after"),
+        ] {
+            builder.add_step(
+                step,
+                vec![command.into()],
+                60,
+                MockJobStepWhen::Always,
+                false,
+            );
+        }
+        if upload {
+            // The uploader rejects raw artifacts before asking for files.
+            builder.add_artifact(
+                None,
+                false,
+                vec!["file".into()],
+                Some(MockJobArtifactWhen::Always),
+                "archive".into(),
+                Some("raw".into()),
+                None,
+            );
+        }
+        let job = builder.build();
+        mock.enqueue_job(job.clone());
+        let got_job = runner
+            .request_job(move |_| async move {
+                Ok(CustomSteps::new(move |commands| {
+                    outputln!("{}", commands[0]);
+                    future::ready(if commands[0] == "script" {
+                        script
+                    } else {
+                        Err(JobError::default())
+                    })
+                }))
+            })
+            .with_subscriber(subscriber.clone())
+            .await
+            .unwrap();
+        assert!(got_job);
+        runner.drain().await;
+        assert_eq!(job.log(), b"script\nafter\n");
+        assert_eq!(job.state(), state);
+        assert_eq!(job.failure_reason().as_deref(), reason);
+        assert_eq!(job.exit_code(), code);
+    }
 }
 
 #[tokio::test]
@@ -396,6 +526,7 @@ async fn job_cancel_step() {
 
         runner.wait_for_space(1).await;
         assert_eq!(MockJobState::Cancelled, job.state());
+        assert_eq!(job.state_updates(), 2);
         handle.dropped().await;
     }
     .with_subscriber(subscriber)

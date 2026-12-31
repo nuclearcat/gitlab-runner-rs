@@ -16,10 +16,7 @@ use tokio::sync::oneshot;
 use tokio_util::io::ReaderStream;
 use tracing::{error, warn};
 
-use crate::{
-    JobResult,
-    client::{ArtifactFormat, ArtifactInfo, Client, JobArtifact},
-};
+use crate::client::{ArtifactFormat, ArtifactInfo, Client, JobArtifact};
 
 const DEFAULT_ARTIFACT_NAME: &str = "default";
 
@@ -253,7 +250,7 @@ impl<'a> Uploader<'a> {
         })
     }
 
-    pub(crate) async fn upload(self) -> JobResult {
+    pub(crate) async fn upload(self) -> Result<(), ()> {
         let (tx, rx) = oneshot::channel();
         self.tx.send(UploadRequest::Finish(tx)).await.unwrap();
         let file = AsyncFile::from_std(match rx.await {

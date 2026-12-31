@@ -11,6 +11,8 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use url::Url;
 use zip::result::ZipError;
 
+use crate::JobResult;
+
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     T: Default + Deserialize<'de>,
@@ -86,31 +88,76 @@ struct JobRequest<'a> {
     info: VersionInfo<'a>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "lowercase")]
-#[allow(dead_code)]
-pub enum JobState {
-    Pending,
+#[derive(Debug, Serialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+pub(crate) enum JobState {
     Running,
     Success,
-    Failed,
+    Failed {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        failure_reason: Option<FailureReason>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+    },
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename = "lower_case")]
+#[derive(Debug, Serialize)]
 struct JobUpdate<'a> {
     token: &'a str,
+    #[serde(flatten)]
     state: JobState,
-    // GitLab records `unknown_failure` when this is left out
-    #[serde(skip_serializing_if = "Option::is_none")]
-    failure_reason: Option<FailureReason>,
 }
 
-/// An enum, as GitLab silently stores a reason it does not know as `unknown_failure`
-#[derive(Debug, Clone, Copy, Serialize)]
+/// Why a job failed. The runner maps newer reasons to compatible ones when
+/// the GitLab instance does not advertise support for them.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum FailureReason {
+pub enum FailureReason {
+    /// The script or its inputs failed.
+    ScriptFailure,
+    /// The runner itself failed.
     RunnerSystemFailure,
+    /// The job exceeded its execution timeout.
+    JobExecutionTimeout,
+    /// The runner could not pull a container image.
+    ImagePullFailure,
+    /// The runner detected a configuration error.
+    RunnerConfigurationError,
+    /// An external service needed by the runner failed.
+    RunnerExternalDependencyFailure,
+    /// The runner was interrupted by an external actor.
+    RunnerInterrupted,
+    /// A suspended job's runtime environment could not be resumed.
+    RuntimeEnvironmentUnavailable,
+    /// GitLab has no more specific reason for this failure.
+    #[serde(other)]
+    UnknownFailure,
+}
+
+#[derive(Debug, Default, Clone, Deserialize, PartialEq, Eq)]
+struct JobFeatures {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    failure_reasons: Vec<FailureReason>,
+}
+
+impl JobFeatures {
+    // Keep the baseline and fallbacks in sync with GitLab Runner's
+    // alwaysSupportedFailureReasons and failureReasonsCompatibilityMap in common/network.go.
+    fn supported_reason(&self, reason: FailureReason) -> FailureReason {
+        use FailureReason::*;
+        if self.failure_reasons.contains(&reason) {
+            return reason;
+        }
+        match reason {
+            ScriptFailure | RunnerSystemFailure | JobExecutionTimeout => reason,
+            RunnerConfigurationError => ScriptFailure,
+            ImagePullFailure | RunnerExternalDependencyFailure | RuntimeEnvironmentUnavailable => {
+                RunnerSystemFailure
+            }
+            RunnerInterrupted | UnknownFailure => UnknownFailure,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -245,6 +292,8 @@ pub(crate) struct JobResponse {
     pub dependencies: Vec<JobDependency>,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub artifacts: Vec<JobArtifact>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    features: JobFeatures,
     #[serde(flatten)]
     unparsed: JsonValue,
 }
@@ -252,6 +301,16 @@ pub(crate) struct JobResponse {
 impl JobResponse {
     pub fn step(&self, name: Phase) -> Option<&JobStep> {
         self.steps.iter().find(|s| s.name == name)
+    }
+
+    pub fn final_state(&self, result: JobResult) -> JobState {
+        match result {
+            Ok(()) => JobState::Success,
+            Err(error) => JobState::Failed {
+                failure_reason: error.reason.map(|r| self.features.supported_reason(r)),
+                exit_code: error.exit_code,
+            },
+        }
     }
 }
 
@@ -312,8 +371,8 @@ impl Client {
         }
     }
 
-    pub async fn request_job(&self) -> Result<Option<JobResponse>, Error> {
-        let request = JobRequest {
+    fn job_request(&self) -> JobRequest<'_> {
+        JobRequest {
             token: &self.token,
             system_id: &self.system_id,
             info: VersionInfo {
@@ -321,12 +380,15 @@ impl Client {
                 features: FeaturesInfo {
                     refspecs: true,
                     upload_multiple_artifacts: true,
+                    return_exit_code: true,
                     ..Default::default()
                 },
                 metadata: &self.metadata,
             },
-        };
+        }
+    }
 
+    pub async fn request_job(&self) -> Result<Option<JobResponse>, Error> {
         let mut url = self.url.clone();
         url.path_segments_mut()
             .unwrap()
@@ -335,7 +397,7 @@ impl Client {
         let r = self
             .client
             .post(url)
-            .json(&request)
+            .json(&self.job_request())
             .send()
             .await?
             .error_for_status()?;
@@ -352,7 +414,6 @@ impl Client {
         id: u64,
         token: &str,
         state: JobState,
-        failure_reason: Option<FailureReason>,
     ) -> Result<JobUpdateReply, Error> {
         let mut url = self.url.clone();
         let id_s = format!("{id}");
@@ -360,11 +421,7 @@ impl Client {
             .unwrap()
             .extend(&["api", "v4", "jobs", &id_s]);
 
-        let update = JobUpdate {
-            token,
-            state,
-            failure_reason,
-        };
+        let update = JobUpdate { token, state };
 
         let r = self.client.put(url).json(&update).send().await?;
 
@@ -504,8 +561,123 @@ impl Client {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::JobError;
     use gitlab_runner_mock::GitlabRunnerMock;
     use serde_json::json;
+
+    #[test]
+    fn advertises_exit_codes() {
+        let client = Client::new(
+            "https://gitlab.example.org".parse().unwrap(),
+            "token".into(),
+            "system".into(),
+            ClientMetadata::default(),
+        );
+        let request = serde_json::to_value(client.job_request()).unwrap();
+        assert_eq!(request["info"]["features"]["return_exit_code"], true);
+    }
+
+    fn job_response(features: Option<JsonValue>) -> JobResponse {
+        let mut job = json!({
+            "id": 1, "token": "t", "allow_git_fetch": true, "variables": [],
+            "steps": [], "dependencies": [], "artifacts": []
+        });
+        if let Some(features) = features {
+            job["features"] = features;
+        }
+        serde_json::from_value(job).unwrap()
+    }
+
+    #[test]
+    fn update_only_reports_known_failure_details() {
+        let job = job_response(None);
+        let update = |state| serde_json::to_value(JobUpdate { token: "t", state }).unwrap();
+        assert_eq!(
+            update(JobState::Running),
+            json!({"token":"t", "state":"running"})
+        );
+        assert_eq!(
+            update(job.final_state(Ok(()))),
+            json!({"token":"t", "state":"success"})
+        );
+        assert_eq!(
+            update(job.final_state(Err(().into()))),
+            json!({"token":"t", "state":"failed"})
+        );
+        assert_eq!(
+            update(job.final_state(Err(JobError {
+                reason: None,
+                exit_code: Some(3)
+            }))),
+            json!({"token":"t", "state":"failed", "exit_code":3})
+        );
+        assert_eq!(
+            update(job.final_state(Err(FailureReason::ScriptFailure.into()))),
+            json!({"token":"t", "state":"failed", "failure_reason":"script_failure"})
+        );
+    }
+
+    #[test]
+    fn negotiate_failure_reason_per_job() {
+        use FailureReason::*;
+        let job = job_response(Some(json!({
+            "failure_reasons": ["new_server_reason", "runner_external_dependency_failure"]
+        })));
+        let error = JobError {
+            reason: Some(RunnerExternalDependencyFailure),
+            exit_code: Some(4),
+        };
+        let update = |job: &JobResponse| {
+            serde_json::to_value(JobUpdate {
+                token: &job.token,
+                state: job.final_state(Err(error)),
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            update(&job),
+            json!({
+                "token": "t", "state": "failed", "failure_reason": "runner_external_dependency_failure", "exit_code": 4
+            })
+        );
+        for features in [
+            None,
+            Some(json!(null)),
+            Some(json!({})),
+            Some(json!({"failure_reasons": null})),
+            Some(json!({"failure_reasons": []})),
+            Some(json!({"failure_reasons": ["image_pull_failure"]})),
+        ] {
+            assert_eq!(
+                update(&job_response(features)),
+                json!({
+                    "token": "t", "state": "failed", "failure_reason": "runner_system_failure", "exit_code": 4
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn failure_reason_fallbacks() {
+        use FailureReason::*;
+        for (reason, fallback) in [
+            (ScriptFailure, ScriptFailure),
+            (RunnerSystemFailure, RunnerSystemFailure),
+            (JobExecutionTimeout, JobExecutionTimeout),
+            (ImagePullFailure, RunnerSystemFailure),
+            (RunnerConfigurationError, ScriptFailure),
+            (RunnerExternalDependencyFailure, RunnerSystemFailure),
+            (RunnerInterrupted, UnknownFailure),
+            (RuntimeEnvironmentUnavailable, RunnerSystemFailure),
+            (UnknownFailure, UnknownFailure),
+        ] {
+            assert_eq!(JobFeatures::default().supported_reason(reason), fallback);
+            let features = JobFeatures {
+                failure_reasons: vec![reason],
+            };
+            assert_eq!(features.supported_reason(reason), reason);
+        }
+    }
 
     #[test]
     fn deserialize_variables() {
@@ -576,7 +748,7 @@ mod test {
 
         if let Some(job) = client.request_job().await.unwrap() {
             client
-                .update_job(job.id, &job.token, JobState::Success, None)
+                .update_job(job.id, &job.token, JobState::Success)
                 .await
                 .unwrap();
         } else {

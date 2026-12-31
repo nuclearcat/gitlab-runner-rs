@@ -98,7 +98,7 @@ impl JobHandler for Logger {
             }
         }
         // Remote quit without telling the job to end
-        Err(())
+        Err(().into())
     }
 }
 

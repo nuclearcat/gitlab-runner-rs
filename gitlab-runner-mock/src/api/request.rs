@@ -94,7 +94,7 @@ impl Respond for JobRequestResponder {
         }
 
         if let Some(job) = self.mock.grab_pending_job() {
-            job.update_state(MockJobState::Running);
+            job.update_state(MockJobState::Running, None, None);
             let dependencies: Vec<_> = job
                 .dependencies()
                 .iter()

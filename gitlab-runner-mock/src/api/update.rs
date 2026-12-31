@@ -11,6 +11,7 @@ pub(crate) struct JobUpdate {
     token: String,
     state: MockJobState,
     failure_reason: Option<String>,
+    exit_code: Option<i32>,
 }
 
 pub(crate) struct JobUpdateResponder {
@@ -49,8 +50,7 @@ impl Respond for JobUpdateResponder {
                     r.state,
                 );
 
-                job.update_state(r.state);
-                job.set_failure_reason(r.failure_reason);
+                job.update_state(r.state, r.failure_reason, r.exit_code);
                 ResponseTemplate::new(StatusCode::OK)
                     .append_header("Job-Status", job.state().to_string())
             }
