@@ -362,7 +362,17 @@ async fn job_fail() {
 #[tokio::test]
 async fn factory_failure_reports_fallback_and_cleans_up() {
     let mock = GitlabRunnerMock::start().await;
-    let job = mock.add_dummy_job("factory".into());
+    let mut builder = mock.job_builder("factory".into());
+    builder.dependency(mock.add_completed_job("inputs".into(), b"broken zip".to_vec()));
+    builder.add_step(
+        MockJobStepName::Script,
+        vec!["script".into()],
+        60,
+        MockJobStepWhen::OnSuccess,
+        false,
+    );
+    let job = builder.build();
+    mock.enqueue_job(job.clone());
     let (mut runner, _subscriber, dir) = setup_runner(&mock).await;
     let error = JobError {
         reason: Some(FailureReason::RunnerExternalDependencyFailure),
@@ -370,7 +380,11 @@ async fn factory_failure_reports_fallback_and_cleans_up() {
     };
     // The mock GitLab instance does not advertise this newer reason.
     let got_job = runner
-        .request_job(move |_| future::err::<SimpleRun<future::Ready<JobResult>>, _>(error))
+        .request_job(move |job| async move {
+            let inputs = job.dependencies().next().unwrap();
+            inputs.download().await.map_err(|_| error)?;
+            SimpleRun::dummy(Ok(())).await
+        })
         .await
         .unwrap();
     assert!(got_job);
